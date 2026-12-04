@@ -654,8 +654,12 @@ describe("getReportedValidityDays", () => {
   });
 
   test("returns null when the material does not parse", () => {
-    expect(getReportedValidityDays({ ...crypto, cert: "garbage" }, new Date())).toBeNull();
-    expect(getReportedValidityDays({ ...crypto, caCert: "garbage" }, new Date())).toBeNull();
+    // A fixed instant, not `new Date()`: the fixture was issued at `issuedAt`, so against
+    // the real clock its leaf drifts into the renewal window a month before it expires and
+    // the garbage-CA case stops reaching the parse failure.
+    const now = daysAfterIssue(1);
+    expect(getReportedValidityDays({ ...crypto, cert: "garbage" }, now)).toBeNull();
+    expect(getReportedValidityDays({ ...crypto, caCert: "garbage" }, now)).toBeNull();
   });
 });
 
