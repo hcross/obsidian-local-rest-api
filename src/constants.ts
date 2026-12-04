@@ -1,4 +1,5 @@
 import { ErrorCode, LocalRestApiSettings } from "./types";
+import { requestSizeFromEnv } from "./envConfig";
 
 export const CERT_NAME = "obsidian-local-rest-api.crt";
 
@@ -142,8 +143,10 @@ export const LicenseUrl =
   "https://raw.githubusercontent.com/coddingtonbear/obsidian-local-rest-api/main/LICENSE";
 
 // Default is 10 MB. Override via OBSIDIAN_MAX_REQUEST_SIZE env var (express size format, e.g. "50mb").
-export const MaximumRequestSize =
-  process.env.OBSIDIAN_MAX_REQUEST_SIZE ?? "10mb";
+export const MaximumRequestSize = requestSizeFromEnv(
+  "OBSIDIAN_MAX_REQUEST_SIZE",
+  "10mb",
+);
 
 // Ceiling on the bytes an MCP *result* will carry -- `vault_read_binary`, whether it
 // embeds them itself or falls back through `embeddedBytesResult`. There is no longer a

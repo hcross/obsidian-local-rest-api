@@ -56,6 +56,7 @@ import {
 } from "../mocks/obsidian";
 
 const API_KEY = "my api key";
+const PLUGIN_ID = "obsidian-local-rest-api";
 const ALLOWED_ORIGINS = ["app://obsidian.md", "capacitor://localhost", "http://localhost"];
 const AUTH = { Authorization: `Bearer ${API_KEY}` };
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -96,8 +97,10 @@ describe("fork hardening — HTTP surface", () => {
     if (opts.audit) delete process.env.OBSIDIAN_AUDIT_LOG;
     else process.env.OBSIDIAN_AUDIT_LOG = "false";
     try {
+      const manifest = new PluginManifest();
+      manifest.id = PLUGIN_ID;
       // @ts-ignore: the mock App does not match Obsidian's interface exactly
-      handler = new RequestHandler(app, new PluginManifest(), mockSettings());
+      handler = new RequestHandler(app, manifest, mockSettings());
     } finally {
       restoreEnv("OBSIDIAN_AUDIT_LOG", previous);
     }
@@ -118,8 +121,13 @@ describe("fork hardening — HTTP surface", () => {
     fs.rmSync(vaultDir, { recursive: true, force: true });
   });
 
+  /** Where the audit log lives: the plugin's own folder under the configuration directory. */
+  function auditLogFile(): string {
+    return path.join(vaultDir, ".obsidian", "plugins", PLUGIN_ID, ".local-rest-api-audit.log");
+  }
+
   async function auditLines(expected: number): Promise<Record<string, unknown>[]> {
-    const file = path.join(vaultDir, ".local-rest-api-audit.log");
+    const file = auditLogFile();
     // The entry is written when the response finishes, a moment after the client sees it.
     for (let i = 0; i < 50; i++) {
       if (fs.existsSync(file)) {
@@ -210,11 +218,8 @@ describe("fork hardening — HTTP surface", () => {
       }
     });
 
-    // KNOWN GAP: body-parser's PayloadTooLargeError reaches the generic error handler,
-    // which answers 500 "Internal Server Error" (and logs a stack per request) for what
-    // is a client error. It should be 413.
-    test.failing("the refusal is a 413, not a 500", async () => {
-      if (configured !== undefined) throw new Error("override in effect");
+    test("the refusal is a 413, not a 500", async () => {
+      if (configured !== undefined) return;
       const log = jest.spyOn(console, "error").mockImplementation(() => undefined);
       try {
         expect((await oversizedPut()).status).toBe(413);
@@ -276,10 +281,9 @@ describe("fork hardening — HTTP surface", () => {
     describe("with the audit log enabled", () => {
       beforeEach(() => build({ audit: true }));
 
-      // KNOWN GAP: the audit middleware runs first and stores the client's raw value,
-      // while the L-02 middleware then overwrites the response header, so the log and the
-      // response disagree (and an unauthenticated caller can write any string to the log).
-      test.failing("the audit log records the same ID the response carries", async () => {
+      // The audit middleware runs after L-02, so the log and the response agree and an
+      // unauthenticated caller cannot write an arbitrary string into the log as an ID.
+      test("the audit log records the same ID the response carries", async () => {
         const res = await request(server)
           .get("/vault/")
           .set(AUTH)
@@ -301,7 +305,7 @@ describe("fork hardening — HTTP surface", () => {
       expect(entry).toMatchObject({ method: "GET", path: "/vault/", status: 200 });
       const expectedHash = createHash("sha256").update(API_KEY).digest("hex").substring(0, 16);
       expect(entry.tokenHash).toBe(expectedHash);
-      const raw = fs.readFileSync(path.join(vaultDir, ".local-rest-api-audit.log"), "utf8");
+      const raw = fs.readFileSync(auditLogFile(), "utf8");
       expect(raw).not.toContain(API_KEY);
     });
 
@@ -311,10 +315,16 @@ describe("fork hardening — HTTP surface", () => {
       expect(entry).toMatchObject({ method: "GET", status: 401, tokenHash: "" });
     });
 
-    test.todo(
-      "the audit log is not readable through the API (it currently sits at the vault root, " +
-        "where GET /vault/.local-rest-api-audit.log can reach it)",
-    );
+    test("the log sits under the configuration directory, which the API refuses to serve", async () => {
+      await request(server).get("/vault/").set(AUTH).expect(200);
+      await auditLines(1);
+      expect(fs.existsSync(path.join(vaultDir, ".local-rest-api-audit.log"))).toBe(false);
+      const res = await request(server)
+        .get(`/vault/.obsidian/plugins/${PLUGIN_ID}/.local-rest-api-audit.log`)
+        .set(AUTH);
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(res.text).not.toContain('"requestId"');
+    });
   });
 
   // ---- Command execution over REST (#6) --------------------------------------
@@ -528,6 +538,59 @@ describe("fork hardening — units", () => {
       expect(names).not.toContain(".local-rest-api-audit.log");
     });
 
+    test("keeps only the newest OBSIDIAN_AUDIT_MAX_BACKUPS rotated files", async () => {
+      process.env.OBSIDIAN_AUDIT_MAX_ENTRIES = "1";
+      process.env.OBSIDIAN_AUDIT_MAX_BACKUPS = "2";
+      let tick = 1_700_000_000_000;
+      const clock = jest.spyOn(Date, "now").mockImplementation(() => (tick += 1000));
+      try {
+        const logger = new AuditLogger(dir);
+        for (let i = 0; i < 6; i++) await logger.log(entry(i));
+        const backups = fs.readdirSync(dir).filter((n) => n.endsWith(".bak")).sort();
+        expect(backups).toHaveLength(2);
+        // The survivors are the two newest rotations.
+        expect(backups[0]).toContain(String(1_700_000_000_000 + 5000));
+        expect(backups[1]).toContain(String(1_700_000_000_000 + 6000 + 0));
+      } finally {
+        clock.mockRestore();
+        delete process.env.OBSIDIAN_AUDIT_MAX_BACKUPS;
+      }
+    });
+
+    test("caps the recorded path so a caller cannot bloat the log", async () => {
+      const logger = new AuditLogger(dir);
+      await logger.log({ ...entry(1), path: "/" + "a".repeat(5000) });
+      const line = JSON.parse(
+        fs.readFileSync(path.join(dir, ".local-rest-api-audit.log"), "utf8").trim(),
+      );
+      expect(line.path.length).toBeLessThanOrEqual(257);
+      expect(line.path.endsWith("…")).toBe(true);
+    });
+
+    test("a write that fails never rejects, and is reported only once", async () => {
+      // A path that is a file cannot be a directory, so every write fails.
+      const blocker = path.join(dir, "blocker");
+      fs.writeFileSync(blocker, "x");
+      const error = jest.spyOn(console, "error").mockImplementation(() => undefined);
+      try {
+        const logger = new AuditLogger(path.join(blocker, "logs"));
+        await expect(logger.log(entry(1))).resolves.toBeUndefined();
+        await expect(logger.log(entry(2))).resolves.toBeUndefined();
+        expect(error).toHaveBeenCalledTimes(1);
+      } finally {
+        error.mockRestore();
+      }
+    });
+
+    test("an empty directory (no desktop vault path) disables logging", async () => {
+      // A relative log path would land in the process's working directory.
+      const stray = path.resolve(".local-rest-api-audit.log");
+      const sizeBefore = fs.existsSync(stray) ? fs.statSync(stray).size : -1;
+      const logger = new AuditLogger("");
+      await expect(logger.log(entry(1))).resolves.toBeUndefined();
+      expect(fs.existsSync(stray) ? fs.statSync(stray).size : -1).toBe(sizeBefore);
+    });
+
     test("writes nothing when OBSIDIAN_AUDIT_LOG=false", async () => {
       process.env.OBSIDIAN_AUDIT_LOG = "false";
       await new AuditLogger(dir).log(entry(1));
@@ -560,11 +623,7 @@ describe("fork hardening — units", () => {
       expect(a).not.toBe(b);
     });
 
-    // KNOWN GAP: the leaf names 127.0.0.1 and the binding host but not `localhost`
-    // (the CA permits it), so https://localhost:<port> fails hostname verification
-    // unless the user adds it under "subject alternative names". The fork's own
-    // generator used to emit it.
-    test.failing("the leaf's subject alternative names include DNS localhost", () => {
+    test("the leaf's subject alternative names include DNS localhost", () => {
       const leaf = leafOf(generate());
       const san = leaf.getExtension("subjectAltName") as {
         altNames: { type: number; value?: string }[];

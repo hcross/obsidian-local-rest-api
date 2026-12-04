@@ -8,6 +8,7 @@ import forge from "node-forge";
 
 import express from "express";
 import http from "http";
+import { join as joinPath } from "path";
 import cors, { CorsOptions } from "cors";
 import rateLimit, { MemoryStore, type RateLimitInfo } from "express-rate-limit";
 import mime from "mime-types";
@@ -271,8 +272,12 @@ export default class RequestHandler {
     this.apiExtensionRouter = express.Router();
     this.publicApiExtensionRouter = express.Router();
     this.operations = new VaultOperations(this.app, this.settings);
+    // The log lives in the plugin's own folder under the configuration directory, which
+    // the API refuses to serve; no desktop vault path (mobile) means no log.
     const vaultPath = (this.app.vault.adapter as { basePath?: string }).basePath ?? "";
-    this.auditLogger = new AuditLogger(vaultPath);
+    this.auditLogger = new AuditLogger(
+      vaultPath ? joinPath(vaultPath, this.app.vault.configDir, "plugins", this.manifest.id) : "",
+    );
     this.events = new EventStreams(this.app, this.operations);
     this.metadataCacheObserver = new MetadataCacheObserver(this.app.metadataCache);
     this.mcpHandler = new McpHandler(this.operations, this.settings, {
@@ -2810,6 +2815,15 @@ export default class RequestHandler {
     res: express.Response,
     next: express.NextFunction,
   ): Promise<void> {
+    // body-parser's refusal of an oversized body: a client error, not a server fault, and
+    // not worth a stack trace in the console on every attempt.
+    if ((err as { type?: string }).type === "entity.too.large") {
+      this.returnCannedResponse(res, {
+        statusCode: 413,
+        message: `The request body exceeds the maximum allowed size (${MaximumRequestSize}).`,
+      });
+      return;
+    }
     if (err.stack) {
       console.error(err.stack);
     } else {
@@ -2975,32 +2989,6 @@ export default class RequestHandler {
       }
       next();
     });
-    // --- Structured audit logging middleware (M-04) ---
-    this.api.use((req, res, next) => {
-      const startMs = Date.now();
-      const requestId = (req.headers['x-request-id'] as string | undefined)
-        ?? (Math.random().toString(36).substring(2, 10) + Date.now().toString(36));
-      req.headers['x-request-id'] = requestId;
-      res.setHeader('X-Request-ID', requestId);
-
-      const authHeader = req.get(this.settings.authorizationHeaderName ?? 'Authorization') ?? '';
-      const bearerMatch = /^Bearer (.+)$/i.exec(authHeader);
-      const tokenHash = bearerMatch ? this.auditLogger.hashToken(bearerMatch[1]) : '';
-
-      res.on('finish', () => {
-        void this.auditLogger.log({
-          ts: new Date().toISOString(),
-          requestId,
-          method: req.method,
-          path: req.path,
-          status: res.statusCode,
-          tokenHash,
-          durationMs: Date.now() - startMs,
-        });
-      });
-      next();
-    });
-    // --------------------------------------------------
     this.api.use(responseTime());
     this.api.use(cors(corsOptions));
 
@@ -3030,6 +3018,31 @@ export default class RequestHandler {
       res.setHeader("X-Request-ID", requestId);
       next();
     });
+    // --- Structured audit logging middleware (M-04) ---
+    // After the L-02 middleware so it records the validated ID the response carries,
+    // not whatever string the client sent.
+    this.api.use((req, res, next) => {
+      const startMs = Date.now();
+      const requestId = req.headers['x-request-id'] as string;
+
+      const authHeader = req.get(this.settings.authorizationHeaderName ?? 'Authorization') ?? '';
+      const bearerMatch = /^Bearer (.+)$/i.exec(authHeader);
+      const tokenHash = bearerMatch ? this.auditLogger.hashToken(bearerMatch[1]) : '';
+
+      res.on('finish', () => {
+        void this.auditLogger.log({
+          ts: new Date().toISOString(),
+          requestId,
+          method: req.method,
+          path: req.path,
+          status: res.statusCode,
+          tokenHash,
+          durationMs: Date.now() - startMs,
+        });
+      });
+      next();
+    });
+    // --------------------------------------------------
 
     // Failed-authentication throttle. One limiter, installed in the two places a
     // credential is actually checked: at the top of the MCP router, and immediately ahead

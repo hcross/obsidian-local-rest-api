@@ -56,6 +56,8 @@ interface GeneratedCertificate {
   keypair: pki.rsa.KeyPair;
 }
 
+const LOCALHOST = "localhost";
+
 function addDays(date: Date, days: number): Date {
   return new Date(date.getTime() + days * MS_PER_DAY);
 }
@@ -75,8 +77,24 @@ function isIpAddress(host: string): boolean {
   return forge.util.bytesFromIP(host) !== null;
 }
 
-function buildSubjectAltNames(options: SubjectAltNameOptions): AltName[] {
+/**
+ * The names the server certificate carries. `permitted` is the signing CA's name
+ * constraints, when it has any: a CA the plugin minted always permits `localhost`, but a
+ * user-supplied one need not, and a leaf naming a forbidden name is rejected by every
+ * verifier, so `localhost` is left off rather than blocking renewal.
+ */
+function buildSubjectAltNames(
+  options: SubjectAltNameOptions,
+  permitted: PermittedName[] | null = null,
+): AltName[] {
+  // `localhost` is how most people type the address of a server bound to loopback, so
+  // the leaf names it or `https://localhost:<port>` fails hostname verification even with
+  // the CA trusted.
+  const localhost: AltName = { type: 2, value: LOCALHOST };
   const altNames: AltName[] = [{ type: 7, ip: DefaultBindingHost }];
+  if (!permitted || namesFitConstraints([localhost], permitted)) {
+    altNames.push(localhost);
+  }
   const bindingHost = options.bindingHost?.trim();
   if (
     bindingHost &&
@@ -96,10 +114,16 @@ function buildSubjectAltNames(options: SubjectAltNameOptions): AltName[] {
       altNames.push({ type: 2, value: name.trim() });
     }
   }
-  return altNames;
+  // Each name once: the binding host or a configured name may itself be "localhost".
+  const seen = new Set<string>();
+  return altNames.filter((name) => {
+    const key = `${name.type}:${name.type === 7 ? name.ip : name.value}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
-const LOCALHOST = "localhost";
 
 /**
  * The names the CA is allowed to certify: everything the leaf will carry,
@@ -300,6 +324,10 @@ function subjectKeyIdentifierOf(certificate: pki.Certificate): string {
 function generateServerCertificate(
   ca: { certificate: pki.Certificate; privateKey: pki.rsa.PrivateKey },
   options: GenerateOptions,
+  // The CA's name constraints, read from its PEM when it is a stored one. A CA minted a
+  // moment ago is still in memory with unencoded extensions and permits `localhost` by
+  // construction, so callers pass null for it.
+  permitted: PermittedName[] | null = null,
 ): GeneratedCertificate {
   const now = options.now ?? new Date();
   const keypair = pki.rsa.generateKeyPair(options.keySize ?? DEFAULT_KEY_SIZE);
@@ -324,7 +352,10 @@ function generateServerCertificate(
       name: "authorityKeyIdentifier",
       keyIdentifier: subjectKeyIdentifierOf(ca.certificate),
     },
-    { name: "subjectAltName", altNames: buildSubjectAltNames(options) },
+    {
+      name: "subjectAltName",
+      altNames: buildSubjectAltNames(options, permitted),
+    },
   ]);
   certificate.sign(ca.privateKey, forge.md.sha256.create());
   return { certificate, keypair };
@@ -394,13 +425,14 @@ export function renewServerCertificateIfNeeded(
   // be rejected by every verifier that honours the constraint, so do not
   // mint one; the expiry warning in settings leads them to regenerate.
   const permitted = readPermittedNames(caCertificate);
-  if (permitted && !namesFitConstraints(buildSubjectAltNames(options), permitted)) {
+  if (permitted && !namesFitConstraints(buildSubjectAltNames(options, permitted), permitted)) {
     return null;
   }
 
   const renewed = generateServerCertificate(
     { certificate: caCertificate, privateKey: caPrivateKey },
     { ...options, now },
+    permitted,
   );
   // A user-supplied key need not belong to the user-supplied certificate;
   // a leaf signed by the wrong key must never replace one that works.
