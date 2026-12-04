@@ -41,7 +41,8 @@ function getErrorMessage(value: unknown): string {
 }
 
 export function sanitizeError(error: unknown, operation: string): string {
-  const err = error as { code?: string; message?: string };
+  // A thrown `undefined` or `null` is legal JavaScript; do not crash the error path on it.
+  const err = (error ?? {}) as { code?: string; message?: string };
 
   if (err.code && KNOWN_CODES[err.code]) {
     return `${operation}: ${KNOWN_CODES[err.code]}`;

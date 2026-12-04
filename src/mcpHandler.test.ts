@@ -2331,6 +2331,21 @@ describe("McpHandler", () => {
       );
     });
 
+    test("command_execute refuses an ID that is not in the allowlist", async () => {
+      const cb = getToolCallback("command_execute");
+      await expect(cb({ commandId: "other-cmd" })).rejects.toThrow("not in the allowed list");
+      expect(ops.executeCommand).not.toHaveBeenCalled();
+    });
+
+    test("command_execute reads the allowlist on every call, not once at startup", async () => {
+      const cb = getToolCallback("command_execute");
+      process.env.OBSIDIAN_ALLOWED_COMMANDS = "a, b ,,c";
+      await cb({ commandId: "b" });
+      expect(ops.executeCommand).toHaveBeenCalledWith("b");
+      process.env.OBSIDIAN_ALLOWED_COMMANDS = "only-this";
+      await expect(cb({ commandId: "b" })).rejects.toThrow("not in the allowed list");
+    });
+
     test("command_execute rejects when the allowlist is unset (fail-secure)", async () => {
       delete process.env.OBSIDIAN_ALLOWED_COMMANDS;
       const cb = getToolCallback("command_execute");
