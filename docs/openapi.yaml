@@ -239,7 +239,7 @@ info:
     
     ## Server-side limits
     
-    These guards are set through environment variables of the Obsidian process; unset, the defaults apply.
+    These guards are set through environment variables of the Obsidian process; unset, the defaults apply. A value that is not a valid number (or size) is ignored with a console warning and the default applies, so a typo never switches a guard off.
     
     | Variable | Default | Effect |
     |---|---|---|
@@ -247,6 +247,13 @@ info:
     | `OBSIDIAN_SEARCH_LIMIT` | `500` | Most Markdown files a JsonLogic search evaluates. |
     | `OBSIDIAN_QUERY_TIMEOUT_MS` | `10000` | Longest a JsonLogic search runs, in milliseconds. |
     | `OBSIDIAN_ALLOWED_COMMANDS` | *(empty)* | Command IDs the MCP `command_execute` tool may run; empty disables the tool. |
+    | `OBSIDIAN_AUDIT_LOG` | *(on)* | Set to `false` to stop writing the audit log. |
+    | `OBSIDIAN_AUDIT_MAX_ENTRIES` | `10000` | Lines written before the audit log is rotated. |
+    | `OBSIDIAN_AUDIT_MAX_BACKUPS` | `3` | Rotated audit files kept; older ones are deleted. |
+    
+    A request body above `OBSIDIAN_MAX_REQUEST_SIZE` is refused with `413`.
+    
+    Every request is recorded in an audit log, one JSON object per line (time, request ID, method, path capped at 256 characters, status, a short hash of the bearer token, duration). It is stored as `.local-rest-api-audit.log` in the plugin's own folder under the vault's configuration directory, which this API refuses to serve; it is not written at all when Obsidian has no desktop vault path (mobile).
     
     ## Testing with this interface
     

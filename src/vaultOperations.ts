@@ -33,17 +33,12 @@ import type {
 import jsonLogic from "json-logic-js";
 import WildcardRegexp from "glob-to-regexp";
 import safeRegex from "safe-regex2";
+import { positiveIntFromEnv } from "./envConfig";
 
 // DoS protection: hard caps on vault search scope and duration.
 // Both can be overridden via environment variables.
-export const SEARCH_LIMIT = parseInt(
-  process.env.OBSIDIAN_SEARCH_LIMIT ?? "500",
-  10,
-);
-export const QUERY_TIMEOUT_MS = parseInt(
-  process.env.OBSIDIAN_QUERY_TIMEOUT_MS ?? "10000",
-  10,
-);
+export const SEARCH_LIMIT = positiveIntFromEnv("OBSIDIAN_SEARCH_LIMIT", 500);
+export const QUERY_TIMEOUT_MS = positiveIntFromEnv("OBSIDIAN_QUERY_TIMEOUT_MS", 10000);
 
 export class FileNotFoundError extends Error {}
 export class CommandNotFoundError extends Error {}

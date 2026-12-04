@@ -232,6 +232,7 @@ describe("generateCryptoSettings", () => {
   test("subject alternative names cover the loopback address, binding host, and configured hostnames", () => {
     expect(altNamesOf(leaf)).toEqual([
       { type: 7, ip: "127.0.0.1" },
+      { type: 2, value: "localhost" },
       { type: 7, ip: "192.168.1.10" },
       { type: 2, value: "obsidian.local" },
       { type: 2, value: "vault.example.com" },
@@ -241,7 +242,10 @@ describe("generateCryptoSettings", () => {
   test("the binding host is not repeated when it is the loopback address, and 0.0.0.0 is not a name", () => {
     for (const bindingHost of ["127.0.0.1", "0.0.0.0", undefined]) {
       const generated = generateCryptoSettings({ bindingHost, keySize: TEST_KEY_SIZE });
-      expect(altNamesOf(parse(generated.cert))).toEqual([{ type: 7, ip: "127.0.0.1" }]);
+      expect(altNamesOf(parse(generated.cert))).toEqual([
+        { type: 7, ip: "127.0.0.1" },
+        { type: 2, value: "localhost" },
+      ]);
     }
   });
 
@@ -257,6 +261,7 @@ describe("generateCryptoSettings", () => {
     const generated = generateCryptoSettings({ bindingHost: "::1", keySize: TEST_KEY_SIZE });
     expect(altNamesOf(parse(generated.cert))).toEqual([
       { type: 7, ip: "127.0.0.1" },
+      { type: 2, value: "localhost" },
       { type: 7, ip: "::1" },
     ]);
   });
@@ -334,6 +339,7 @@ describe("renewServerCertificateIfNeeded", () => {
     expect(daysBetween(now, leaf.validity.notAfter)).toBeCloseTo(LEAF_VALIDITY_DAYS, 5);
     expect(altNamesOf(leaf)).toEqual([
       { type: 7, ip: "127.0.0.1" },
+      { type: 2, value: "localhost" },
       { type: 2, value: "obsidian.local" },
     ]);
   });
@@ -341,6 +347,49 @@ describe("renewServerCertificateIfNeeded", () => {
   test("renews with a subset of the names the CA permits", () => {
     const now = new Date(issuedAt.getTime() + (LEAF_VALIDITY_DAYS + 10) * 24 * 3600 * 1000);
     const renewed = renewServerCertificateIfNeeded(crypto, { now, keySize: TEST_KEY_SIZE });
+    expect(renewed).not.toBeNull();
+    if (!renewed) return;
+    expect(altNamesOf(parse(renewed.cert))).toEqual([
+      { type: 7, ip: "127.0.0.1" },
+      { type: 2, value: "localhost" },
+    ]);
+  });
+
+  test("leaves localhost off when the CA's constraints do not permit it, rather than refusing to renew", () => {
+    // A user-supplied CA need not permit localhost. A leaf naming a forbidden name is
+    // rejected by every verifier, and refusing to renew would let the certificate expire.
+    const material = generateCryptoSettings({ now: issuedAt, keySize: TEST_KEY_SIZE });
+    const ca = parse(material.caCert);
+    const loopbackOnly = forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SEQUENCE, true, [
+      forge.asn1.create(forge.asn1.Class.CONTEXT_SPECIFIC, 0, true, [
+        forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SEQUENCE, true, [
+          forge.asn1.create(
+            forge.asn1.Class.CONTEXT_SPECIFIC,
+            7,
+            false,
+            forge.util.bytesFromIP("127.0.0.1") + "\xff\xff\xff\xff",
+          ),
+        ]),
+        // DNS names are only constrained once the CA lists at least one (RFC 5280), so
+        // this entry is what makes `localhost` forbidden rather than merely unmentioned.
+        forge.asn1.create(forge.asn1.Class.UNIVERSAL, forge.asn1.Type.SEQUENCE, true, [
+          forge.asn1.create(forge.asn1.Class.CONTEXT_SPECIFIC, 2, false, "obsidian.local"),
+        ]),
+      ]),
+    ]);
+    ca.setExtensions([
+      ...ca.extensions.filter((ext: { name?: string }) => ext.name !== "nameConstraints"),
+      { id: "2.5.29.30", name: "nameConstraints", critical: true, value: loopbackOnly },
+    ]);
+    ca.sign(forge.pki.privateKeyFromPem(material.caPrivateKey), forge.md.sha256.create());
+    const stored = { ...material, caCert: forge.pki.certificateToPem(ca) };
+    expect(readPermittedNames(parse(stored.caCert))).toEqual([
+      { type: 7, ip: "127.0.0.1" },
+      { type: 2, value: "obsidian.local" },
+    ]);
+
+    const now = new Date(issuedAt.getTime() + (LEAF_VALIDITY_DAYS + 10) * 24 * 3600 * 1000);
+    const renewed = renewServerCertificateIfNeeded(stored, { now, keySize: TEST_KEY_SIZE });
     expect(renewed).not.toBeNull();
     if (!renewed) return;
     expect(altNamesOf(parse(renewed.cert))).toEqual([{ type: 7, ip: "127.0.0.1" }]);
@@ -383,6 +432,7 @@ describe("renewServerCertificateIfNeeded", () => {
     if (!renewed) return;
     expect(altNamesOf(parse(renewed.cert))).toEqual([
       { type: 7, ip: "127.0.0.1" },
+      { type: 2, value: "localhost" },
       { type: 2, value: "renamed.local" },
     ]);
   });

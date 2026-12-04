@@ -55,6 +55,13 @@ import { fakeRealpath } from "../mocks/disk";
 import * as fs from "fs";
 import { ConfigDirAccessError } from "./vaultPath";
 
+// STOPGAP, not a fix. About one run in three of this file fails one test, a different one
+// each time (a 404 or 412 where the handler answered correctly in isolation, or "socket
+// hang up"), on upstream 5.6.0 as well as on the fork; no single test or shared state has
+// been identified. A genuine regression fails every attempt, so retrying keeps CI usable
+// without hiding one. Remove once the cause is found.
+jest.retryTimes(2, { logErrorsBeforeRetry: true });
+
 describe("requestHandler", () => {
   const API_KEY = "my api key";
 
